@@ -1,6 +1,8 @@
-// agent-guest-only.js - COMPLETE UPDATED VERSION WITH BIN STATUS FIX
+// agent-guest-only.js - COMPLETE UPDATED VERSION
 // Object sensor DISABLED for immediate functionality
 // Module ID HARDCODED to 9
+// ✅ IMMEDIATE RESTART: guestStart during end/reset is queued and runs right after reset
+// ✅ Single-flight reset, early session_ended, capability reporting to backend
 const mqtt = require('mqtt');
 const axios = require('axios');
 const fs = require('fs');
@@ -76,7 +78,7 @@ const CONFIG = {
       start: { motorId: "04", type: "01" },
       stop: { motorId: "04", type: "00" }
     },
-    // ✅ NEW: one-time can compressor activation, sent once after WebSocket connects
+    // ✅ one-time can compressor activation, sent once after WebSocket connects
     canCompressor: {
       activate: { motorId: "06", type: "03" }
     },
@@ -103,23 +105,25 @@ const CONFIG = {
 
   timing: {
     beltToWeight: 1800,
-    beltToStepper: 1800,       // ⚡ was 2200 - same distance as beltToWeight
+    beltToStepper: 1800,
     beltReverse: 3500,
     stepperRotate: 1500,
-    stepperReset: 2200,        // ⚡ was 3000 - same as stepperRotate
+    stepperReset: 2200,
     compactorIdleStop: 5000,
-    positionSettle: 100,       // ⚡ was 200 - belt stops within 100ms
+    positionSettle: 100,
     gateOperation: 600,
     autoPhotoDelay: 2500,
     sessionTimeout: 300000,
     sessionMaxDuration: 600000,
     weightDelay: 600,
-    photoDelay: 300,           // ⚡ was 600 - 300ms buffer is enough
+    photoDelay: 300,
     calibrationDelay: 800,
     commandDelay: 100,
     resetHomeDelay: 1000,
     itemDropDelay: 300,
-    photoPositionDelay: 100
+    photoPositionDelay: 100,
+    resetCycleWaitMax: 15000,      // ✅ max wait for in-flight cycle during reset
+    pendingStartMaxAge: 30000      // ✅ drop queued guestStart older than this
   },
   
   heartbeat: {
@@ -137,11 +141,17 @@ const CONFIG = {
 // ============================================
 const HARDCODED_MODULE_ID = '09';
 
+// ✅ Capabilities reported to backend (backend skips waiting if supported)
+const AGENT_FEATURES = {
+  supportsQueuedStart: true,
+  agentVersion: 'guest-2026.11.03'
+};
+
 // ============================================
 // STATE MANAGEMENT
 // ============================================
 const state = {
-  moduleId: HARDCODED_MODULE_ID,  // ✅ Hardcoded to 09
+  moduleId: HARDCODED_MODULE_ID,
   aiResult: null,
   weight: null,
   autoCycleEnabled: false,
@@ -172,8 +182,12 @@ const state = {
   resetting: false,
   itemAlreadyPositioned: false,
 
-  // ✅ NEW: guards the one-time can compressor activation
   canCompressorActivated: false,
+
+  // ✅ session-transition guards
+  resetPromise: null,
+  pendingGuestStart: null,
+  sessionEndNotified: false,
   
   binStatus: {
     plastic: false,
@@ -354,9 +368,6 @@ async function stopCompactor() {
 // ============================================
 // ONE-TIME CAN COMPRESSOR ACTIVATION
 // ============================================
-// ✅ NEW: fired once, right after the WebSocket connection is established.
-// Guarded by state.canCompressorActivated so it never repeats, even if the
-// WebSocket drops and reconnects later in the process lifetime.
 async function activateCanCompressorOnce() {
   if (state.canCompressorActivated) {
     return;
@@ -368,8 +379,6 @@ async function activateCanCompressorOnce() {
     log('🔨 Can compressor activated (one-time)', 'crusher');
   } catch (error) {
     log(`❌ Can compressor activation failed: ${error.message}`, 'error');
-    // Leave canCompressorActivated as false so it can be retried on the
-    // next WebSocket open if activation failed.
   }
 }
 
@@ -385,7 +394,6 @@ async function scheduleNextPhotoWithPositioning() {
   state.autoPhotoTimer = setTimeout(async () => {
     if (state.autoCycleEnabled && !state.cycleInProgress && !state.awaitingDetection) {
       
-      // ⚡ Single belt stop before weight check
       try {
         await executeCommand('customMotor', CONFIG.motors.belt.stop);
         await delay(CONFIG.timing.positionSettle);
@@ -396,11 +404,8 @@ async function scheduleNextPhotoWithPositioning() {
       log('🔍 Checking weight for item presence...', 'info');
       
       try {
-        // getWeight HTTP call triggers measurement (includes 600ms internal delay)
-        // But the actual weight VALUE arrives via WebSocket (function '06')
-        // So we need an EXTRA delay to let the WS response arrive and populate state.weight
         await executeCommand('getWeight');
-        await delay(CONFIG.timing.weightDelay);  // ✅ RESTORED - wait for WS response
+        await delay(CONFIG.timing.weightDelay);
         
         if (!state.weight || state.weight.weight < CONFIG.detection.minValidWeight) {
           log(`⚖️ No item detected (weight: ${state.weight ? state.weight.weight + 'g' : 'null'}) - waiting...`, 'debug');
@@ -425,12 +430,14 @@ async function scheduleNextPhotoWithPositioning() {
         return;
       }
       
+      // ✅ Session may have ended while weighing
+      if (!state.autoCycleEnabled) return;
+      
       state.awaitingDetection = true;
       state.itemAlreadyPositioned = false;
       
       try {
         if (CONFIG.detection.positionBeforePhoto) {
-          // ⚡ Belt is already stopped from above - go straight to positioning
           log('🔄 [STEP 1] Moving belt to camera position...', 'info');
           
           const beltStartTime = Date.now();
@@ -468,7 +475,7 @@ async function scheduleNextPhotoWithPositioning() {
         }
       }
     }
-  }, 500);  // ✅ RESTORED to 500ms - 100ms was too aggressive for serial polling
+  }, 500);
 }
 
 // ============================================
@@ -476,7 +483,7 @@ async function scheduleNextPhotoWithPositioning() {
 // ============================================
 
 function checkSystemHealth() {
-  const status = state.autoCycleEnabled ? 'ACTIVE' : 'IDLE';
+  const status = state.resetting ? 'RESETTING' : (state.autoCycleEnabled ? 'ACTIVE' : 'IDLE');
   const compactor = state.compactorRunning ? 'ON' : 'OFF';
   log(`💓 System: ${status} | Compactor: ${compactor}`, 'info');
 }
@@ -532,16 +539,18 @@ const heartbeat = {
       event: 'heartbeat',
       moduleId: state.moduleId,
       isReady: state.isReady,
+      resetting: state.resetting || !!state.resetPromise,
       autoCycleEnabled: state.autoCycleEnabled,
       compactorRunning: state.compactorRunning,
       lastCycleTime: state.lastCycleTime,
       detectionStats: state.detectionStats,
       mode: 'guest_only',
       sensorEnabled: false,
+      ...AGENT_FEATURES,
       timestamp
     }));
     
-    const sessionStatus = state.autoCycleEnabled ? 'ACTIVE' : 'IDLE';
+    const sessionStatus = state.resetting ? 'RESETTING' : (state.autoCycleEnabled ? 'ACTIVE' : 'IDLE');
     const compactorStatus = state.compactorRunning ? '🔨' : '⚪';
     
     console.log(`💓 ${state.moduleId} | ${sessionStatus} | ${compactorStatus}`);
@@ -575,12 +584,16 @@ function runDiagnostics() {
   
   console.log('\n🎯 System:');
   console.log(`   deviceId: ${CONFIG.device.id}`);
+  console.log(`   agentVersion: ${AGENT_FEATURES.agentVersion}`);
   console.log(`   moduleId: ${state.moduleId} (HARDCODED)`);
   console.log(`   isReady: ${state.isReady}`);
   console.log(`   autoCycle: ${state.autoCycleEnabled}`);
   console.log(`   resetting: ${state.resetting}`);
+  console.log(`   resetInFlight: ${state.resetPromise ? 'YES' : 'NO'}`);
+  console.log(`   pendingGuestStart: ${state.pendingGuestStart ? state.pendingGuestStart.sessionCode : 'NONE'}`);
   console.log(`   cycleInProgress: ${state.cycleInProgress}`);
   console.log(`   guestSession: ${state.isGuestSession}`);
+  console.log(`   sessionCode: ${state.sessionCode || 'NONE'}`);
   
   console.log('\n' + '='.repeat(60) + '\n');
   
@@ -827,18 +840,15 @@ async function executeAutoCycle() {
   
   log(`⚡ Item #${state.itemsProcessed}: ${cycleData.material} (${cycleData.weight}g)`, 'success');
 
-  // ✅ PUBLISH CYCLE COMPLETE IMMEDIATELY - before motors run
   mqttClient.publish(CONFIG.mqtt.topics.cycleComplete, JSON.stringify(cycleData));
 
   try {
-    // ⚡ Fire-and-forget compactor start - don't await, it's independent
     if (cycleData.material === 'PLASTIC_BOTTLE') {
       startContinuousCompactor().catch(err => log(`Compactor bg error: ${err.message}`, 'error'));
     } else {
       log('🔨 Skipping compactor (metal can - auto-crushed)', 'crusher');
     }
 
-    
     await executeCommand('customMotor', CONFIG.motors.belt.toStepper);
     await delay(CONFIG.timing.beltToStepper);
     
@@ -855,15 +865,16 @@ async function executeAutoCycle() {
 
     resetCompactorIdleTimer();
 
-    // ⚡ Fire stepper home but DON'T wait for it - overlap with next detection
     executeCommand('stepperMotor', { position: CONFIG.motors.stepper.positions.home })
       .catch(err => log(`Stepper home error: ${err.message}`, 'error'));
     
-    // ⚡ Small buffer to let stepper command register, then free the cycle
     await delay(200);
 
     trackCycleTime(cycleStartTime);
-    resetInactivityTimer();
+    
+    if (state.autoCycleEnabled) {
+      resetInactivityTimer();
+    }
 
   } catch (error) {
     log(`Cycle error: ${error.message}`, 'error');
@@ -880,6 +891,91 @@ async function executeAutoCycle() {
     await scheduleNextPhotoWithPositioning();
   }
 }
+
+// ============================================
+// SESSION TRANSITION HELPERS
+// ============================================
+function notifySessionEnded() {
+  if (state.sessionEndNotified || !state.sessionCode) return;
+  state.sessionEndNotified = true;
+
+  mqttClient.publish(CONFIG.mqtt.topics.status, JSON.stringify({
+    deviceId: CONFIG.device.id,
+    status: 'session_ended',
+    event: 'session_ended',
+    sessionCode: state.sessionCode,
+    itemsProcessed: state.itemsProcessed,
+    sessionType: 'guest',
+    ...AGENT_FEATURES,
+    timestamp: new Date().toISOString()
+  }), { qos: 1 });
+
+  log(`📤 Session end sent to backend (Code: ${state.sessionCode}, Items: ${state.itemsProcessed})`, 'info');
+}
+
+async function closeGateSafely() {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      await executeCommand('closeGate');
+      await delay(300);
+      log(`✅ Gate close command ${attempt} sent`, 'success');
+    } catch (error) {
+      log(`❌ Gate close attempt ${attempt} failed: ${error.message}`, 'error');
+    }
+  }
+}
+
+function publishReadyState() {
+  mqttClient.publish(CONFIG.mqtt.topics.status, JSON.stringify({
+    deviceId: CONFIG.device.id,
+    status: 'ready',
+    event: 'reset_complete',
+    isReady: true,
+    autoCycleEnabled: false,
+    ...AGENT_FEATURES,
+    timestamp: new Date().toISOString()
+  }), { qos: 1 });
+
+  // Only show "Press Start" if no new user is already queued
+  if (!state.pendingGuestStart) {
+    mqttClient.publish(CONFIG.mqtt.topics.screenState, JSON.stringify({
+      deviceId: CONFIG.device.id,
+      state: 'waiting_for_guest',
+      message: 'Press Start to begin',
+      timestamp: new Date().toISOString()
+    }));
+  }
+}
+
+function queueGuestStart(payload) {
+  state.pendingGuestStart = { ...payload, _receivedAt: Date.now() };
+
+  mqttClient.publish(CONFIG.mqtt.topics.status, JSON.stringify({
+    deviceId: CONFIG.device.id,
+    status: 'resetting',
+    event: 'guest_start_queued',
+    sessionCode: payload.sessionCode,
+    ...AGENT_FEATURES,
+    timestamp: new Date().toISOString()
+  }));
+}
+
+function processPendingGuestStart() {
+  const pending = state.pendingGuestStart;
+  if (!pending) return;
+  state.pendingGuestStart = null;
+
+  if (Date.now() - pending._receivedAt > CONFIG.timing.pendingStartMaxAge) {
+    log(`⚠️ Dropping stale queued guest start (${pending.sessionCode})`, 'warning');
+    return;
+  }
+
+  log(`▶️ Starting queued guest session (${pending.sessionCode})`, 'info');
+  startGuestSession(pending).catch(err =>
+    log(`Queued session start error: ${err.message}`, 'error')
+  );
+}
+
 // ============================================
 // GUEST SESSION MANAGEMENT
 // ============================================
@@ -898,6 +994,7 @@ async function startGuestSession(sessionData) {
     state.sessionId = sessionData.sessionId;
     state.sessionCode = sessionData.sessionCode;
     state.isGuestSession = true;
+    state.sessionEndNotified = false;
     
     state.autoCycleEnabled = true;
     state.itemsProcessed = 0;
@@ -912,6 +1009,12 @@ async function startGuestSession(sessionData) {
     
     await executeCommand('calibrateWeight');
     await delay(CONFIG.timing.calibrationDelay);
+    
+    // Session may have been ended while preparing
+    if (!state.autoCycleEnabled) {
+      log('ℹ️ Session ended during start - not opening gate', 'info');
+      return;
+    }
     
     await executeCommand('openGate');
     await delay(CONFIG.timing.commandDelay);
@@ -931,11 +1034,17 @@ async function startGuestSession(sessionData) {
       sessionType: 'guest',
       sessionId: state.sessionId,
       sessionCode: state.sessionCode,
+      ...AGENT_FEATURES,
       timestamp: new Date().toISOString()
-    }));
+    }), { qos: 1 });
     
     log('⏳ Waiting 4 seconds for first item...', 'info');
     await delay(4000);
+    
+    if (!state.autoCycleEnabled) {
+      log('ℹ️ Session ended before first item check - not scheduling detection', 'info');
+      return;
+    }
     
     await scheduleNextPhotoWithPositioning();
     
@@ -948,85 +1057,67 @@ async function startGuestSession(sessionData) {
   }
 }
 
-async function resetSystemForNextUser(forceStop = false) {
+// ✅ Single-flight reset: concurrent callers share one reset; queued start runs right after
+function resetSystemForNextUser(forceStop = false, { skipGateClose = false } = {}) {
+  if (state.resetPromise) {
+    log('🔁 Reset already in progress - joining existing reset', 'debug');
+    return state.resetPromise;
+  }
+
+  state.resetPromise = performReset(forceStop, skipGateClose).finally(() => {
+    state.resetPromise = null;
+    processPendingGuestStart();
+  });
+
+  return state.resetPromise;
+}
+
+async function performReset(forceStop, skipGateClose) {
   const resetStartTime = Date.now();
-  
+
   console.log('\n' + '='.repeat(50));
   console.log(`🔄 RESET AFTER SESSION #${state.sessionCount}`);
   console.log('='.repeat(50) + '\n');
-  
-  log('🚪 Ensuring gate is closed (reset start)...', 'info');
-  try {
-    await executeCommand('closeGate');
-    await delay(400);
-    log('✅ Gate close confirmed at reset start', 'success');
-  } catch (error) {
-    log(`Gate close error (non-fatal): ${error.message}`, 'error');
-  }
-  
-  try {
-    await executeCommand('closeGate');
-    await delay(300);
-    log('✅ Gate close confirmed (second attempt)', 'success');
-  } catch (error) {
-    // Ignore
-  }
-  
+
   state.resetting = true;
-  
+  state.isReady = false;
+  state.autoCycleEnabled = false;
+  state.awaitingDetection = false;
+
+  if (state.autoPhotoTimer) {
+    clearTimeout(state.autoPhotoTimer);
+    state.autoPhotoTimer = null;
+  }
+  clearSessionTimers();
+
+  // Tell backend first so it frees the device without waiting on hardware
+  notifySessionEnded();
+
   try {
-    state.autoCycleEnabled = false;
-    state.awaitingDetection = false;
-    
-    if (state.autoPhotoTimer) {
-      clearTimeout(state.autoPhotoTimer);
-      state.autoPhotoTimer = null;
+    if (!skipGateClose) {
+      log('🚪 Closing gate (reset start)...', 'info');
+      await closeGateSafely();
     }
-    
+
     if (state.cycleInProgress) {
-      const maxWait = 60000;
+      log('⏳ Waiting for in-flight cycle to finish...', 'info');
       const startWait = Date.now();
-      
-      while (state.cycleInProgress && (Date.now() - startWait) < maxWait) {
-        await delay(2000);
+      while (state.cycleInProgress && (Date.now() - startWait) < CONFIG.timing.resetCycleWaitMax) {
+        await delay(200);
       }
     }
-    
-    if (forceStop) {
+
+    if (state.compactorRunning) {
+      // ⚡ Skip crush-finish wait when the next user is already waiting
+      if (!forceStop && !state.pendingGuestStart) await delay(2000);
       await stopCompactor();
-    } else {
-      if (state.compactorRunning) {
-        await delay(2000);
-        await stopCompactor();
-      }
     }
-    
+
     await executeCommand('customMotor', CONFIG.motors.belt.stop);
 
   } catch (error) {
     log(`Reset error: ${error.message}`, 'error');
   } finally {
-    try {
-      if (state.sessionCode && state.itemsProcessed >= 0) {
-        log(`📤 Notifying backend: Session ended (Code: ${state.sessionCode}, Items: ${state.itemsProcessed})`, 'info');
-        
-        mqttClient.publish(CONFIG.mqtt.topics.status, JSON.stringify({
-          deviceId: CONFIG.device.id,
-          status: 'session_ended',
-          event: 'session_ended',
-          sessionCode: state.sessionCode,
-          itemsProcessed: state.itemsProcessed,
-          sessionType: 'guest',
-          timestamp: new Date().toISOString()
-        }));
-        
-        log('✅ Session end notification sent', 'success');
-        await delay(1500);
-      }
-    } catch (error) {
-      log(`⚠️ Session end notification error: ${error.message}`, 'warning');
-    }
-    
     state.aiResult = null;
     state.weight = null;
     state.sessionId = null;
@@ -1039,36 +1130,19 @@ async function resetSystemForNextUser(forceStop = false) {
     state.isGuestSession = false;
     state.lastItemTime = null;
     state.itemAlreadyPositioned = false;
-    
+
     clearSessionTimers();
-    
+
     state.resetting = false;
     state.isReady = true;
-    
+
     console.log('='.repeat(50));
     console.log('✅ READY FOR NEXT USER');
     console.log('='.repeat(50) + '\n');
-    
-    mqttClient.publish(CONFIG.mqtt.topics.status, JSON.stringify({
-      deviceId: CONFIG.device.id,
-      status: 'ready',
-      event: 'reset_complete',
-      isReady: true,
-      autoCycleEnabled: false,
-      timestamp: new Date().toISOString()
-    }));
-    
-    mqttClient.publish(CONFIG.mqtt.topics.screenState, JSON.stringify({
-      deviceId: CONFIG.device.id,
-      state: 'waiting_for_guest',
-      message: 'Press Start to begin',
-      timestamp: new Date().toISOString()
-    }));
-    
-    log('✅ System ready for next guest', 'success');
-    
-    const resetDuration = Date.now() - resetStartTime;
-    log(`⏱️ Reset completed in ${resetDuration}ms`, 'perf');
+
+    publishReadyState();
+
+    log(`⏱️ Reset completed in ${Date.now() - resetStartTime}ms`, 'perf');
   }
 }
 
@@ -1077,35 +1151,25 @@ async function resetSystemForNextUser(forceStop = false) {
 // ============================================
 
 async function handleSessionTimeout(reason) {
+  if (!state.isGuestSession || state.resetPromise || state.resetting) {
+    log(`⏱️ Timeout (${reason}) ignored - no active session or reset already running`, 'debug');
+    return;
+  }
+
   log(`⏱️ Session timeout: ${reason}`, 'warning');
-  
-  log('🚪 Closing gate immediately (timeout)', 'warning');
-  try {
-    await executeCommand('closeGate');
-    await delay(400);
-    log('✅ Gate closed on timeout', 'success');
-  } catch (error) {
-    log(`❌ Gate close error: ${error.message}`, 'error');
-  }
-  
-  try {
-    await executeCommand('closeGate');
-    await delay(300);
-    log('✅ Gate close confirmed (second attempt)', 'success');
-  } catch (error) {
-    // Ignore
-  }
-  
+
+  state.resetting = true;
+  state.isReady = false;
   state.autoCycleEnabled = false;
   state.awaitingDetection = false;
-  
+
   if (state.autoPhotoTimer) {
     clearTimeout(state.autoPhotoTimer);
     state.autoPhotoTimer = null;
   }
-  
+
   try {
-    if (state.sessionCode && state.itemsProcessed >= 0) {
+    if (state.sessionCode) {
       mqttClient.publish(CONFIG.mqtt.topics.status, JSON.stringify({
         deviceId: CONFIG.device.id,
         status: 'session_timeout',
@@ -1114,27 +1178,18 @@ async function handleSessionTimeout(reason) {
         sessionCode: state.sessionCode,
         itemsProcessed: state.itemsProcessed,
         sessionType: 'guest',
+        ...AGENT_FEATURES,
         timestamp: new Date().toISOString()
-      }));
-      
-      await delay(2000);
+      }), { qos: 1 });
     }
   } catch (error) {
     // Ignore
   }
-  
-  if (state.cycleInProgress) {
-    const maxWait = 60000;
-    const startWait = Date.now();
-    
-    while (state.cycleInProgress && (Date.now() - startWait) < maxWait) {
-      await delay(1000);
-    }
-  }
-  
-  state.resetting = false;
-  
-  await resetSystemForNextUser(false);
+
+  log('🚪 Closing gate immediately (timeout)', 'warning');
+  await closeGateSafely();
+
+  await resetSystemForNextUser(false, { skipGateClose: true });
 }
 
 function resetInactivityTimer() {
@@ -1192,9 +1247,6 @@ function connectWebSocket() {
   state.ws.on('open', () => {
     log('✅ WebSocket connected', 'success');
 
-    // ✅ NEW: activate the can compressor exactly once after the WebSocket
-    // connection is established. Fire-and-forget so it doesn't block
-    // anything else in the 'open' handler.
     activateCanCompressorOnce().catch(err =>
       log(`Can compressor activation error: ${err.message}`, 'error')
     );
@@ -1204,7 +1256,6 @@ function connectWebSocket() {
     try {
       const message = JSON.parse(data.toString());
       
-      // ✅ Ignore moduleId responses from WS - we use hardcoded value
       if (message.function === '01') {
         log(`ℹ️ WS moduleId received: ${message.moduleId} (ignored - using hardcoded ${HARDCODED_MODULE_ID})`, 'debug');
         return;
@@ -1227,7 +1278,9 @@ function connectWebSocket() {
         if (state.autoCycleEnabled && state.awaitingDetection) {
           state.awaitingDetection = false;
           log('🔍 AI detection complete - measuring weight...', 'detection');
-          setTimeout(() => executeCommand('getWeight'), 100);  // ⚡ was 300ms
+          setTimeout(() => {
+            executeCommand('getWeight').catch(err => log(`getWeight error: ${err.message}`, 'error'));
+          }, 100);
         }
         return;
       }
@@ -1256,7 +1309,6 @@ function connectWebSocket() {
             state.binStatus[binInfo.key] = true;
           }
           
-          // ✅ PUBLISH WITH RETAIN FLAG
           mqttClient.publish(CONFIG.mqtt.topics.binStatus, JSON.stringify({
             deviceId: CONFIG.device.id,
             binCode: binCode,
@@ -1313,9 +1365,15 @@ function connectWebSocket() {
           if (state.weight.weight <= 0 && state.calibrationAttempts < 2) {
             state.calibrationAttempts++;
             setTimeout(async () => {
-              await executeCommand('calibrateWeight');
-              setTimeout(() => executeCommand('getWeight'), CONFIG.timing.calibrationDelay);
-            }, 200);  // ⚡ was 500ms
+              try {
+                await executeCommand('calibrateWeight');
+                setTimeout(() => {
+                  executeCommand('getWeight').catch(err => log(`getWeight error: ${err.message}`, 'error'));
+                }, CONFIG.timing.calibrationDelay);
+              } catch (err) {
+                log(`Recalibration error: ${err.message}`, 'error');
+              }
+            }, 200);
             return;
           }
           
@@ -1332,39 +1390,38 @@ function connectWebSocket() {
           }
           
           if (state.aiResult.materialType === 'UNKNOWN') {
-  if (state.detectionRetries < CONFIG.detection.maxRetries) {
-    state.detectionRetries++;
-    log(`🔄 Unknown material - retry ${state.detectionRetries}/${CONFIG.detection.maxRetries} in ${CONFIG.detection.retryDelay}ms`, 'warning');
-    
-    state.awaitingDetection = true;
-    state.aiResult = null;
-    
-    setTimeout(async () => {
-      if (!state.autoCycleEnabled) return;
-      try {
-        log('📸 Retaking photo...', 'camera');
-        await executeCommand('takePhoto');
-      } catch (err) {
-        log(`Retry photo error: ${err.message}`, 'error');
-        state.awaitingDetection = false;
-        state.cycleInProgress = true;
-        executeRejectionCycle();
-      }
-    }, CONFIG.detection.retryDelay);  // 1500ms — already in your config
-    
-    return;
-  }
-  
-  // Exceeded maxRetries — now reject
-  log(`❌ Unknown material after ${state.detectionRetries} retries - rejecting`, 'warning');
-  state.cycleInProgress = true;
-  executeRejectionCycle();
-  return;
-}
+            if (state.detectionRetries < CONFIG.detection.maxRetries) {
+              state.detectionRetries++;
+              log(`🔄 Unknown material - retry ${state.detectionRetries}/${CONFIG.detection.maxRetries} in ${CONFIG.detection.retryDelay}ms`, 'warning');
+              
+              state.awaitingDetection = true;
+              state.aiResult = null;
+              
+              setTimeout(async () => {
+                if (!state.autoCycleEnabled) return;
+                try {
+                  log('📸 Retaking photo...', 'camera');
+                  await executeCommand('takePhoto');
+                } catch (err) {
+                  log(`Retry photo error: ${err.message}`, 'error');
+                  state.awaitingDetection = false;
+                  state.cycleInProgress = true;
+                  executeRejectionCycle();
+                }
+              }, CONFIG.detection.retryDelay);
+              
+              return;
+            }
+            
+            log(`❌ Unknown material after ${state.detectionRetries} retries - rejecting`, 'warning');
+            state.cycleInProgress = true;
+            executeRejectionCycle();
+            return;
+          }
           
           log('✅ Starting auto cycle...', 'success');
           state.cycleInProgress = true;
-          executeAutoCycle();  // ⚡ was setTimeout 500ms
+          executeAutoCycle();
         }
         return;
       }
@@ -1396,8 +1453,8 @@ const mqttClient = mqtt.connect(CONFIG.mqtt.brokerUrl, {
 mqttClient.on('connect', () => {
   log('✅ MQTT connected', 'success');
   
-  mqttClient.subscribe(CONFIG.mqtt.topics.commands);
-  mqttClient.subscribe(CONFIG.mqtt.topics.guestStart);
+  mqttClient.subscribe(CONFIG.mqtt.topics.commands, { qos: 1 });
+  mqttClient.subscribe(CONFIG.mqtt.topics.guestStart, { qos: 1 });
   
   mqttClient.publish(CONFIG.mqtt.topics.status, JSON.stringify({
     deviceId: CONFIG.device.id,
@@ -1405,32 +1462,36 @@ mqttClient.on('connect', () => {
     event: 'device_connected',
     mode: 'guest_only',
     sensorEnabled: false,
+    ...AGENT_FEATURES,
     timestamp: new Date().toISOString()
   }), { retain: true });
   
-  // ✅ System is immediately ready with hardcoded moduleId
-  state.isReady = true;
-  log(`✅ System ready - moduleId hardcoded to ${HARDCODED_MODULE_ID}`, 'success');
+  if (!state.autoCycleEnabled && !state.resetting && !state.resetPromise) {
+    state.isReady = true;
+    log(`✅ System ready - moduleId hardcoded to ${HARDCODED_MODULE_ID}`, 'success');
+    
+    mqttClient.publish(CONFIG.mqtt.topics.status, JSON.stringify({
+      deviceId: CONFIG.device.id,
+      status: 'ready',
+      event: 'startup_ready',
+      moduleId: state.moduleId,
+      isReady: true,
+      mode: 'guest_only',
+      sensorEnabled: false,
+      ...AGENT_FEATURES,
+      timestamp: new Date().toISOString()
+    }));
+    
+    mqttClient.publish(CONFIG.mqtt.topics.screenState, JSON.stringify({
+      deviceId: CONFIG.device.id,
+      state: 'waiting_for_guest',
+      message: 'Press Start to begin',
+      timestamp: new Date().toISOString()
+    }));
+  } else {
+    log('ℹ️ MQTT reconnected during active session/reset - not announcing ready', 'info');
+  }
   
-  mqttClient.publish(CONFIG.mqtt.topics.status, JSON.stringify({
-    deviceId: CONFIG.device.id,
-    status: 'ready',
-    event: 'startup_ready',
-    moduleId: state.moduleId,
-    isReady: true,
-    mode: 'guest_only',
-    sensorEnabled: false,
-    timestamp: new Date().toISOString()
-  }));
-  
-  mqttClient.publish(CONFIG.mqtt.topics.screenState, JSON.stringify({
-    deviceId: CONFIG.device.id,
-    state: 'waiting_for_guest',
-    message: 'Press Start to begin',
-    timestamp: new Date().toISOString()
-  }));
-  
-  // ✅ PUBLISH INITIAL BIN STATUS
   mqttClient.publish(CONFIG.mqtt.topics.binStatus, JSON.stringify({
     deviceId: CONFIG.device.id,
     binStatus: state.binStatus,
@@ -1450,25 +1511,39 @@ mqttClient.on('message', async (topic, message) => {
   try {
     const payload = JSON.parse(message.toString());
     
+    // ============================================
+    // GUEST START
+    // ============================================
     if (topic === CONFIG.mqtt.topics.guestStart) {
-      if (state.resetting || !state.isReady) {
-        log('System not ready for guest session', 'warning');
+      if (payload.sessionCode && payload.sessionCode === state.sessionCode && state.autoCycleEnabled) {
+        log(`ℹ️ Duplicate guestStart for active session ${payload.sessionCode} - ignored`, 'debug');
         return;
       }
-      
-      if (state.autoCycleEnabled) {
-        log('Session already active - resetting first', 'info');
-        await resetSystemForNextUser(false);
-        await delay(2000);
+
+      // ⚡ A session is still running: end it now and queue the new one
+      if (state.autoCycleEnabled && !state.resetting && !state.resetPromise) {
+        queueGuestStart(payload);
+        log(`⚡ Session active - ending it, guest session ${payload.sessionCode} queued`, 'info');
+        resetSystemForNextUser(false).catch(err => log(`Reset error: ${err.message}`, 'error'));
+        return;
       }
-      
+
+      // ⚡ Ending / resetting: queue, starts the moment reset finishes
+      if (state.resetting || state.resetPromise || !state.isReady) {
+        queueGuestStart(payload);
+        log(`⏳ Reset in progress - guest session ${payload.sessionCode} queued`, 'info');
+        return;
+      }
+
       await startGuestSession(payload);
       return;
     }
     
+    // ============================================
+    // COMMANDS
+    // ============================================
     if (topic === CONFIG.mqtt.topics.commands) {
       
-      // ✅ NEW: getBinStatus command
       if (payload.action === 'getBinStatus') {
         log('📊 Bin status requested', 'info');
         
@@ -1484,7 +1559,6 @@ mqttClient.on('message', async (topic, message) => {
         return;
       }
       
-      // ✅ NEW: resetBinStatus command
       if (payload.action === 'resetBinStatus') {
         log('🗑️ Resetting bin status', 'info');
         
@@ -1519,7 +1593,6 @@ mqttClient.on('message', async (topic, message) => {
         return;
       }
       
-      // ✅ NEW: testBinFull command
       if (payload.action === 'testBinFull') {
         const binCode = payload.params?.binCode || 0;
         
@@ -1559,12 +1632,15 @@ mqttClient.on('message', async (topic, message) => {
           event: 'status_response',
           isReady: state.isReady,
           autoCycleEnabled: state.autoCycleEnabled,
-          resetting: state.resetting,
+          resetting: state.resetting || !!state.resetPromise,
           compactorRunning: state.compactorRunning,
           moduleId: state.moduleId,
+          sessionCode: state.sessionCode,
+          pendingSessionCode: state.pendingGuestStart?.sessionCode || null,
           detectionStats: state.detectionStats,
           mode: 'guest_only',
           sensorEnabled: false,
+          ...AGENT_FEATURES,
           timestamp: new Date().toISOString()
         }));
         
@@ -1577,20 +1653,29 @@ mqttClient.on('message', async (topic, message) => {
       }
       
       if (payload.action === 'emergencyStop') {
-        await executeCommand('closeGate');
-        await executeCommand('customMotor', CONFIG.motors.belt.stop);
+        state.autoCycleEnabled = false;
+        state.awaitingDetection = false;
+        state.pendingGuestStart = null;
+        
+        if (state.autoPhotoTimer) {
+          clearTimeout(state.autoPhotoTimer);
+          state.autoPhotoTimer = null;
+        }
+        clearSessionTimers();
+        
+        try { await executeCommand('closeGate'); } catch (e) { /* ignore */ }
+        try { await executeCommand('customMotor', CONFIG.motors.belt.stop); } catch (e) { /* ignore */ }
         await stopCompactor();
         
-        state.autoCycleEnabled = false;
         state.cycleInProgress = false;
         state.resetting = false;
         state.isReady = false;
+        log('🛑 EMERGENCY STOP - send forceReset to recover', 'warning');
         return;
       }
       
       if (payload.action === 'forceReset') {
         state.cycleInProgress = false;
-        state.resetting = false;
         await resetSystemForNextUser(true);
         return;
       }
@@ -1599,38 +1684,42 @@ mqttClient.on('message', async (topic, message) => {
         console.log('\n' + '🚨'.repeat(25));
         console.log('🛑 END SESSION COMMAND RECEIVED');
         console.log('🚨'.repeat(25) + '\n');
-        
+
+        const hasSession = state.isGuestSession || state.autoCycleEnabled;
+
+        // ⚡ Already idle: nothing to reset, report ready instantly
+        if (!hasSession && !state.resetPromise && !state.resetting) {
+          log('ℹ️ No active session - already idle, reporting ready', 'info');
+          executeCommand('closeGate').catch(() => {});
+          state.isReady = true;
+          publishReadyState();
+          return;
+        }
+
+        // Reset already running (e.g. timeout): just join it
+        if (state.resetPromise) {
+          log('🔁 Reset already running - endSession joins it', 'debug');
+          await state.resetPromise;
+          return;
+        }
+
+        // ⚡ Lock synchronously so a guestStart arriving right after is QUEUED
+        state.resetting = true;
+        state.isReady = false;
         state.autoCycleEnabled = false;
         state.awaitingDetection = false;
-        
+
         if (state.autoPhotoTimer) {
           clearTimeout(state.autoPhotoTimer);
           state.autoPhotoTimer = null;
         }
-        
-        log('🚪 IMMEDIATE GATE CLOSE - Attempt 1', 'warning');
-        try {
-          await executeCommand('closeGate');
-          await delay(400);
-          log('✅ Gate close command 1 sent', 'success');
-        } catch (error) {
-          log(`❌ Gate close attempt 1 failed: ${error.message}`, 'error');
-        }
-        
-        log('🚪 IMMEDIATE GATE CLOSE - Attempt 2 (safety)', 'warning');
-        try {
-          await executeCommand('closeGate');
-          await delay(400);
-          log('✅ Gate close command 2 sent', 'success');
-        } catch (error) {
-          log(`❌ Gate close attempt 2 failed: ${error.message}`, 'error');
-        }
-        
-        console.log('✅ Gate closing commands sent - proceeding with reset\n');
-        
-        state.resetting = false;
-        
-        await resetSystemForNextUser(false);
+
+        notifySessionEnded();
+
+        log('🚪 IMMEDIATE GATE CLOSE', 'warning');
+        await closeGateSafely();
+
+        await resetSystemForNextUser(false, { skipGateClose: true });
         return;
       }
       
@@ -1671,6 +1760,7 @@ function gracefulShutdown() {
   
   if (state.ws) {
     try {
+      state.ws.removeAllListeners();
       state.ws.close();
     } catch (e) {
       // Ignore
@@ -1693,7 +1783,7 @@ process.on('uncaughtException', (error) => {
 });
 
 process.on('unhandledRejection', (error) => {
-  log(`Unhandled rejection: ${error.message}`, 'error');
+  log(`Unhandled rejection: ${error?.message || error}`, 'error');
   console.error(error);
 });
 
@@ -1704,6 +1794,7 @@ console.log('='.repeat(50));
 console.log('🚀 RVM AGENT - GUEST MODE - SPEED OPTIMIZED');
 console.log('='.repeat(50));
 console.log(`Device: ${CONFIG.device.id}`);
+console.log(`Agent version: ${AGENT_FEATURES.agentVersion}`);
 console.log(`Module ID: ${HARDCODED_MODULE_ID} (HARDCODED)`);
 console.log(`Config: ${machineConfigPath}`);
 console.log('Mode: Guest users only');
@@ -1712,9 +1803,6 @@ console.log('Session timeout: 5 minutes inactivity');
 console.log('✅ Gate closes IMMEDIATELY on session end');
 console.log('✅ Bin status tracking with retain flag');
 console.log('✅ One-time can compressor activation on WebSocket connect');
-console.log('⚡ SPEED OPTIMIZED: ~6.5s/item (was ~11.4s)');
-console.log('   - Stepper reset overlapped with next detection');
-console.log('   - Reduced timing delays across the board');
-console.log('   - Fire-and-forget compactor start');
-console.log('   - Removed redundant belt stops & weight delays');
+console.log('⚡ Immediate restart: new session queued during end/reset');
+console.log('⚡ SPEED OPTIMIZED: ~6.5s/item');
 console.log('='.repeat(50) + '\n');
